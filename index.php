@@ -435,7 +435,10 @@ function process_uploaded_file(string $dirname): void
                         throw new UploadError("Disallowed file found in zip: $file_name");
                     }
                 }
-                $zip_archive->extractTo($dirname);
+                validate_zip_size($zip_archive);
+                if (!@$zip_archive->extractTo($dirname)) {
+                    throw new UploadError("Unable to extract files from zip");
+                }
             } else {
                 throw new UploadError("Unable to unzip uploaded file");
             }
@@ -450,6 +453,51 @@ function process_uploaded_file(string $dirname): void
         }
     } catch (Exception $e) {
         throw new UploadError("Error encountered uploading file: " . $e->getMessage());
+    }
+}
+
+// Reject zips that would take up too much disk space once extracted. The sizes
+// recorded in a zip can be forged, so count the actual uncompressed bytes. This
+// is done without writing anything to disk.
+function validate_zip_size(ZipArchive $zip_archive): void
+{
+    $max_entries = 10000;
+    $max_bytes = 1024 * 1024 * 1024; // 1 GB
+
+    if ($zip_archive->numFiles > $max_entries) {
+        throw new UploadError("Zip has too many files (limit is $max_entries)");
+    }
+
+    $total_bytes = 0;
+    $seen = [];
+    for ($i = 0; $i < $zip_archive->numFiles; $i++) {
+        $file_name = $zip_archive->getNameIndex($i);
+        if (str_ends_with($file_name, "/")) {
+            continue; // directories have no contents
+        }
+
+        // getStream() only finds the first entry with a given name, so a
+        // duplicate would be extracted without its size being counted
+        if (isset($seen[$file_name])) {
+            throw new UploadError("Duplicate file found in zip: $file_name");
+        }
+        $seen[$file_name] = true;
+
+        $stream = @$zip_archive->getStream($file_name);
+        if ($stream === false) {
+            throw new UploadError("Unable to read file in zip: $file_name");
+        }
+        while (!feof($stream)) {
+            $data = @fread($stream, 1024 * 1024);
+            if ($data === false) {
+                throw new UploadError("Unable to read file in zip: $file_name");
+            }
+            $total_bytes += strlen($data);
+            if ($total_bytes > $max_bytes) {
+                throw new UploadError("Zip contents are too large (limit is 1 GB uncompressed)");
+            }
+        }
+        fclose($stream);
     }
 }
 
