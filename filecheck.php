@@ -20,8 +20,9 @@ if (!class_exists("UploadError")) {
 // for short text files, and for text in encodings other than UTF-8.
 const FILE_TYPES_BY_EXTENSION = [
     'txt' => ['text/plain'],
-    'htm' => ['text/html', 'text/plain'],
-    'html' => ['text/html', 'text/plain'],
+    // HTML that starts with an XML declaration is reported as XML.
+    'htm' => ['text/html', 'text/plain', 'text/xml', 'application/xml', 'application/xhtml+xml'],
+    'html' => ['text/html', 'text/plain', 'text/xml', 'application/xml', 'application/xhtml+xml'],
     'xhtml' => ['text/html', 'application/xhtml+xml', 'text/xml', 'application/xml', 'text/plain'],
     'css' => ['text/css', 'text/plain'],
     'svg' => ['image/svg+xml', 'text/xml', 'application/xml', 'text/plain'],
@@ -44,6 +45,15 @@ const FILE_TYPES_BY_EXTENSION = [
     'pdf' => ['application/pdf'],
 ];
 
+// Text types, which are also checked for NUL bytes and PHP code.
+const FILE_TEXT_EXTENSIONS = ['txt', 'htm', 'html', 'xhtml', 'css', 'svg'];
+
+/** Whether a file name has a text book type, such as .html or .css. */
+function is_text_file(string $name): bool
+{
+    return in_array(strtolower(pathinfo($name, PATHINFO_EXTENSION)), FILE_TEXT_EXTENSIONS, true);
+}
+
 /**
  * Reject a file whose contents do not match its extension.
  * $name is the file name as uploaded; $path is where the file is stored.
@@ -62,5 +72,38 @@ function check_file_type(string $path, string $name): void
     if ($detected === false || !in_array($detected, FILE_TYPES_BY_EXTENSION[$extension], true)) {
         $shown = $detected === false ? "unknown" : $detected;
         throw new UploadError("File contents ($shown) do not match the extension: $name");
+    }
+    if (is_text_file($name)) {
+        check_text_contents($path, $name);
+    }
+}
+
+/**
+ * Reject a text file that is binary or contains PHP code.
+ * fileinfo reports the encoding, and PHP's own tokenizer finds PHP tags,
+ * including <?= ?>, without mistaking an <?xml declaration for PHP.
+ */
+function check_text_contents(string $path, string $name): void
+{
+    // Book text is UTF-8 or a single-byte encoding. fileinfo reports "binary"
+    // for binary data, and utf-16le or utf-16be for UTF-16.
+    $finfo = new finfo(FILEINFO_MIME_ENCODING);
+    $encoding = (string) $finfo->file($path);
+    if ($encoding === "binary" || str_starts_with($encoding, "utf-16")) {
+        throw new UploadError("File contents do not match the extension: $name");
+    }
+    $contents = file_get_contents($path);
+    if ($contents === false) {
+        throw new UploadError("Unable to read uploaded file");
+    }
+    foreach (token_get_all($contents) as $token) {
+        if (!is_array($token)) {
+            continue;
+        }
+        $is_php = $token[0] === T_OPEN_TAG_WITH_ECHO
+            || ($token[0] === T_OPEN_TAG && stripos($token[1], "<?php") === 0);
+        if ($is_php) {
+            throw new UploadError("File contents do not match the extension: $name");
+        }
     }
 }

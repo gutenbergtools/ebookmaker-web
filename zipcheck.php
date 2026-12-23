@@ -25,16 +25,16 @@ const ZIP_MAX_PATH = 1024;
 const ZIP_MAX_NAME = 255;
 const ZIP_MAX_DEPTH = 20;
 
-// Book file types accepted inside a zip, by extension.
-const ZIP_ALLOWED_EXTENSIONS = [
-    'txt', 'htm', 'html', 'xhtml', 'css', 'jpg', 'jpeg', 'png', 'gif', 'svg',
-    'bmp', 'ttf', 'otf', 'woff', 'woff2', 'mp3', 'mid', 'midi', 'ogg', 'wav', 'mxl', 'pdf',
-];
-const ZIP_TEXT_EXTENSIONS = ['txt', 'htm', 'html', 'xhtml', 'css', 'svg'];
-// Must not appear anywhere in a name, as in "file.php.jpg".
+// Accepted book file types are the keys of FILE_TYPES_BY_EXTENSION in filecheck.php.
+//
+// These extensions must not appear anywhere in a name, as in "file.php.jpg",
+// because some server configurations act on an extension in the middle of a
+// name, not only the last one. The list follows the OWASP File Upload Cheat
+// Sheet: server-side script and handler extensions, executables, server
+// configuration files, and nested archives.
 const ZIP_FORBIDDEN_EXTENSIONS = [
     'php', 'php3', 'php4', 'php5', 'php7', 'php8', 'phtml', 'pht', 'phar', 'phps',
-    'cgi', 'pl', 'py', 'rb', 'sh', 'exe', 'dll', 'so', 'htaccess', 'ini',
+    'cgi', 'pl', 'py', 'rb', 'sh', 'shtml', 'exe', 'dll', 'so', 'htaccess', 'ini',
     'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'mxl',
 ];
 
@@ -76,14 +76,7 @@ function validate_zip_entries(ZipArchive $zip): void
             continue;
         }
 
-        $base = strtolower((string) end($parts));
-        $pieces = explode(".", $base);
-        // PHP turns a NUL byte in a stored name into a space, so ignore spaces here.
-        $middles = array_map(fn ($piece) => str_replace(" ", "", $piece), array_slice($pieces, 1, -1));
-        if (
-            str_starts_with($base, ".") || str_ends_with($base, ".") || str_ends_with($base, " ") || count($pieces) < 2
-            || !in_array(end($pieces), ZIP_ALLOWED_EXTENSIONS, true) || array_intersect($middles, ZIP_FORBIDDEN_EXTENSIONS)
-        ) {
+        if (!is_allowed_file_name((string) end($parts))) {
             throw new UploadError("Disallowed file in zip: $name");
         }
         $key = strtolower(join("/", $parts));
@@ -92,6 +85,29 @@ function validate_zip_entries(ZipArchive $zip): void
         }
         $seen[$key] = true;
     }
+}
+
+/**
+ * Whether a file name is a book file name: not hidden, with an accepted final
+ * extension, and with no forbidden extension anywhere else in the name.
+ */
+function is_allowed_file_name(string $base): bool
+{
+    $base = strtolower($base);
+    if (str_starts_with($base, ".") || str_ends_with($base, ".") || str_ends_with($base, " ")) {
+        return false;
+    }
+    $pieces = explode(".", $base);
+    if (count($pieces) < 2 || !isset(FILE_TYPES_BY_EXTENSION[end($pieces)])) {
+        return false;
+    }
+    // PHP turns a NUL byte in a stored name into a space, so ignore spaces here.
+    foreach (array_slice($pieces, 1, -1) as $piece) {
+        if (in_array(str_replace(" ", "", $piece), ZIP_FORBIDDEN_EXTENSIONS, true)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
@@ -152,7 +168,8 @@ function extract_zip_safely(ZipArchive $zip, string $dirname): void
 }
 
 /**
- * Copy one zip entry to an open file, checking sizes and text contents while writing.
+ * Copy one zip entry to an open file, checking sizes while writing.
+ * The written file's type and text contents are checked afterwards by check_file_type().
  * $total is the byte count for the whole zip so far, updated here.
  * Returns the entry's stat data and CRC hash.
  *
@@ -164,8 +181,7 @@ function copy_zip_entry(ZipArchive $zip, int $i, $in, $out, string $name, int &$
 {
     $stat = $zip->statIndex($i);
     $compressed = $stat === false ? 0 : (int) $stat['comp_size'];
-    $is_text = in_array(strtolower(pathinfo($name, PATHINFO_EXTENSION)), ZIP_TEXT_EXTENSIONS, true);
-    [$bytes, $tail, $crc] = [0, "", hash_init("crc32b")];
+    [$bytes, $crc] = [0, hash_init("crc32b")];
     while (!feof($in)) {
         $data = @fread($in, 1024 * 1024);
         if ($data === false || fwrite($out, $data) !== strlen($data)) {
@@ -182,14 +198,6 @@ function copy_zip_entry(ZipArchive $zip, int $i, $in, $out, string $name, int &$
         if ($bytes > 64 * 1024 && !$stored && ($compressed === 0 || $bytes > $compressed * ZIP_MAX_RATIO)) {
             throw new UploadError("Zip entry expands too much: $name");
         }
-        if ($is_text && str_contains($data, "\0")) {
-            throw new UploadError("File contents do not match the extension: $name");
-        }
-        // Keep a few bytes from the previous chunk, so a tag split across chunks is still found.
-        if ($is_text && stripos($tail . $data, "<?php") !== false) {
-            throw new UploadError("File contents do not match the extension: $name");
-        }
-        $tail = substr($data, -4);
     }
     return [$stat, $crc];
 }
@@ -197,25 +205,6 @@ function copy_zip_entry(ZipArchive $zip, int $i, $in, $out, string $name, int &$
 /** Check a single uploaded file's contents the way zip entries are checked. */
 function check_file_contents(string $path, string $name): void
 {
-    $in = fopen($path, "rb");
-    if ($in === false) {
-        throw new UploadError("Unable to read uploaded file");
-    }
-    $is_text = in_array(strtolower(pathinfo($name, PATHINFO_EXTENSION)), ZIP_TEXT_EXTENSIONS, true);
-    $tail = "";
-    while (!feof($in)) {
-        $data = fread($in, 1024 * 1024);
-        if ($data === false) {
-            fclose($in);
-            throw new UploadError("Unable to read uploaded file");
-        }
-        if ($is_text && (str_contains($data, "\0") || stripos($tail . $data, "<?php") !== false)) {
-            fclose($in);
-            throw new UploadError("File contents do not match the extension: $name");
-        }
-        $tail = substr($data, -4);
-    }
-    fclose($in);
     check_file_type($path, $name);
 }
 

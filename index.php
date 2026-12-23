@@ -443,8 +443,8 @@ function process_uploaded_file(string $dirname): void
         // If it's a zip, check every entry, and only if all pass extract
         // the archive one entry at a time.
         if ($file_ext == "zip") {
-            $magic = (string) file_get_contents($file_tmp, false, null, 0, 4);
-            if (!in_array($magic, ["PK\x03\x04", "PK\x05\x06"], strict: true)) {
+            $finfo = new finfo(FILEINFO_MIME_TYPE);
+            if ($finfo->file($file_tmp) !== "application/zip") {
                 throw new UploadError("Uploaded file is not a zip file");
             }
             $zip_archive = new ZipArchive();
