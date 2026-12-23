@@ -6,7 +6,10 @@
 // validate_zip_entries() checks every entry's name, type and contents rules
 // before anything is written. extract_zip_safely() then extracts one entry at
 // a time, checking sizes and contents while writing. Both throw UploadError.
+// Each extracted file is then checked with check_file_type() from filecheck.php.
 //
+
+require_once __DIR__ . "/filecheck.php";
 
 if (!class_exists("UploadError")) {
     class UploadError extends Exception
@@ -25,14 +28,14 @@ const ZIP_MAX_DEPTH = 20;
 // Book file types accepted inside a zip, by extension.
 const ZIP_ALLOWED_EXTENSIONS = [
     'txt', 'htm', 'html', 'xhtml', 'css', 'jpg', 'jpeg', 'png', 'gif', 'svg',
-    'ttf', 'otf', 'woff', 'woff2', 'mp3', 'mid', 'midi', 'm4a', 'ogg',
+    'bmp', 'ttf', 'otf', 'woff', 'woff2', 'mp3', 'mid', 'midi', 'ogg', 'wav', 'mxl', 'pdf',
 ];
 const ZIP_TEXT_EXTENSIONS = ['txt', 'htm', 'html', 'xhtml', 'css', 'svg'];
 // Must not appear anywhere in a name, as in "file.php.jpg".
 const ZIP_FORBIDDEN_EXTENSIONS = [
     'php', 'php3', 'php4', 'php5', 'php7', 'php8', 'phtml', 'pht', 'phar', 'phps',
     'cgi', 'pl', 'py', 'rb', 'sh', 'exe', 'dll', 'so', 'htaccess', 'ini',
-    'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar',
+    'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'mxl',
 ];
 
 /** Reject a zip with unsafe names, links, or file types before anything is written. */
@@ -134,7 +137,7 @@ function extract_zip_safely(ZipArchive $zip, string $dirname): void
             throw new UploadError("Unable to extract zip entry: $name");
         }
         try {
-            [$stat, $bytes, $head, $crc] = copy_zip_entry($zip, $i, $in, $out, $name, $total);
+            [$stat, $crc] = copy_zip_entry($zip, $i, $in, $out, $name, $total);
         } finally {
             // Close both files even when a check above rejects the entry.
             fclose($in);
@@ -143,7 +146,7 @@ function extract_zip_safely(ZipArchive $zip, string $dirname): void
         if ($stat === false || hexdec(hash_final($crc)) !== $stat['crc']) {
             throw new UploadError("Damaged file in zip: $name");
         }
-        check_head_matches_extension($name, $head, $bytes);
+        check_file_type($target, $name);
         chmod($target, 0644);
     }
 }
@@ -151,24 +154,23 @@ function extract_zip_safely(ZipArchive $zip, string $dirname): void
 /**
  * Copy one zip entry to an open file, checking sizes and text contents while writing.
  * $total is the byte count for the whole zip so far, updated here.
- * Returns the entry's stat data, bytes written, first 512 bytes, and CRC hash.
+ * Returns the entry's stat data and CRC hash.
  *
  * @param resource $in
  * @param resource $out
- * @return array{0: array<string, int|string>|false, 1: int, 2: string, 3: \HashContext}
+ * @return array{0: array<string, int|string>|false, 1: \HashContext}
  */
 function copy_zip_entry(ZipArchive $zip, int $i, $in, $out, string $name, int &$total): array
 {
     $stat = $zip->statIndex($i);
     $compressed = $stat === false ? 0 : (int) $stat['comp_size'];
     $is_text = in_array(strtolower(pathinfo($name, PATHINFO_EXTENSION)), ZIP_TEXT_EXTENSIONS, true);
-    [$bytes, $head, $tail, $crc] = [0, "", "", hash_init("crc32b")];
+    [$bytes, $tail, $crc] = [0, "", hash_init("crc32b")];
     while (!feof($in)) {
         $data = @fread($in, 1024 * 1024);
         if ($data === false || fwrite($out, $data) !== strlen($data)) {
             throw new UploadError("Unable to extract zip entry: $name");
         }
-        $head = strlen($head) < 512 ? substr($head . $data, 0, 512) : $head;
         hash_update($crc, $data);
         $bytes += strlen($data);
         $total += strlen($data);
@@ -189,7 +191,7 @@ function copy_zip_entry(ZipArchive $zip, int $i, $in, $out, string $name, int &$
         }
         $tail = substr($data, -4);
     }
-    return [$stat, $bytes, $head, $crc];
+    return [$stat, $crc];
 }
 
 /** Check a single uploaded file's contents the way zip entries are checked. */
@@ -200,7 +202,7 @@ function check_file_contents(string $path, string $name): void
         throw new UploadError("Unable to read uploaded file");
     }
     $is_text = in_array(strtolower(pathinfo($name, PATHINFO_EXTENSION)), ZIP_TEXT_EXTENSIONS, true);
-    [$size, $head, $tail] = [0, "", ""];
+    $tail = "";
     while (!feof($in)) {
         $data = fread($in, 1024 * 1024);
         if ($data === false) {
@@ -212,40 +214,9 @@ function check_file_contents(string $path, string $name): void
             throw new UploadError("File contents do not match the extension: $name");
         }
         $tail = substr($data, -4);
-        $head = strlen($head) < 512 ? substr($head . $data, 0, 512) : $head;
-        $size += strlen($data);
     }
     fclose($in);
-    check_head_matches_extension($name, $head, $size);
-}
-
-/** Check that a file's first bytes match its extension, and that text is not PHP code. */
-function check_head_matches_extension(string $name, string $head, int $size): void
-{
-    $signatures = [
-        'jpg' => "\xFF\xD8\xFF", 'jpeg' => "\xFF\xD8\xFF", 'png' => "\x89PNG\r\n\x1A\n", 'gif' => ["GIF87a", "GIF89a"],
-        'ttf' => ["\x00\x01\x00\x00", "true", "ttcf"], 'otf' => ["OTTO", "\x00\x01\x00\x00"],
-        'woff' => "wOFF", 'woff2' => "wOF2", 'ogg' => "OggS", 'mid' => "MThd", 'midi' => "MThd",
-    ];
-    $extension = strtolower(pathinfo($name, PATHINFO_EXTENSION));
-    if ($size === 0) {
-        return;
-    }
-    $matches = true;
-    if (isset($signatures[$extension])) {
-        $matches = false;
-        foreach ((array) $signatures[$extension] as $signature) {
-            $matches = $matches || str_starts_with($head, $signature);
-        }
-    } elseif ($extension === 'mp3') {
-        $matches = str_starts_with($head, "ID3") || (strlen($head) > 1 && $head[0] === "\xFF" && (ord($head[1]) & 0xE0) === 0xE0);
-    } elseif ($extension === 'm4a') {
-        $matches = substr($head, 4, 4) === "ftyp";
-    }
-    // Any file, whatever its type, must not contain PHP code.
-    if (!$matches || stripos($head, "<?php") !== false) {
-        throw new UploadError("File contents do not match the extension: $name");
-    }
+    check_file_type($path, $name);
 }
 
 /** macOS resource forks and Finder metadata, which locate_file_for_ebookmaker() already ignores. */

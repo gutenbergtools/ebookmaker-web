@@ -16,6 +16,7 @@ header('X-Content-Type-Options: nosniff');
 header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
 header('Referrer-Policy: no-referrer');
 
+require_once __DIR__ . "/filecheck.php";
 require_once __DIR__ . "/zipcheck.php";
 
 // Get all user inputs.

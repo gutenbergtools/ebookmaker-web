@@ -38,9 +38,10 @@ For Apache, with `mod_headers` enabled:
     Header always set Content-Security-Policy "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-same-origin allow-downloads"
 </Directory>
 
-# With PHP-FPM, PHP must be disabled in a Location, not a Directory.
-# The <If true> is needed because the default php-fpm configuration uses an
-# <If> to set the handler, and that runs after Location.
+# With PHP-FPM, PHP must be disabled in a Location, not a Directory,
+# because FilesMatch and If are applied after Directory. The <If true> is
+# needed when the php-fpm handler is itself set inside <If>, and is
+# harmless with Debian's default php-fpm configuration.
 <Location /cache>
     <If true>
         SetHandler none

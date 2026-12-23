@@ -6,6 +6,7 @@
 // missing include, so this script exercises the code itself.
 
 $root = dirname(__DIR__);
+require_once $root . "/filecheck.php";
 require_once $root . "/zipcheck.php";
 
 /** @var int $failures */
@@ -86,7 +87,7 @@ check(run_zip("$work/log.zip", $dir) === null && !file_exists("$dir/OUTPUT.TXT")
 
 // One upload through index.php, which catches errors such as a missing include.
 $site = temp_dir();
-foreach (["index.php", "zipcheck.php"] as $file) {
+foreach (["index.php", "zipcheck.php", "filecheck.php"] as $file) {
     copy("$root/$file", "$site/$file");
 }
 mkdir("$site/cache");
