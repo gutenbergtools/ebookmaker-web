@@ -105,7 +105,7 @@ function extract_zip_safely(ZipArchive $zip, string $dirname): void
     for ($i = 0; $i < $zip->numFiles; $i++) {
         $name = (string) $zip->getNameIndex($i);
         // The page writes its own log to output.txt before extraction.
-        if (skip_zip_entry($name) || $name === "output.txt") {
+        if (skip_zip_entry($name) || strtolower($name) === "output.txt") {
             continue;
         }
         $parts = explode("/", rtrim($name, "/"));
@@ -128,46 +128,68 @@ function extract_zip_safely(ZipArchive $zip, string $dirname): void
         $in = @$zip->getStream($name);
         $out = @fopen($target, "xb"); // fails if anything already exists there
         if ($in === false || $out === false) {
+            if (is_resource($in)) {
+                fclose($in);
+            }
             throw new UploadError("Unable to extract zip entry: $name");
         }
-        $stat = $zip->statIndex($i);
-        $compressed = $stat === false ? 0 : (int) $stat['comp_size'];
-        $is_text = in_array(strtolower(pathinfo($name, PATHINFO_EXTENSION)), ZIP_TEXT_EXTENSIONS, true);
-        [$bytes, $head, $tail, $crc] = [0, "", "", hash_init("crc32b")];
-        while (!feof($in)) {
-            $data = @fread($in, 1024 * 1024);
-            if ($data === false || fwrite($out, $data) !== strlen($data)) {
-                throw new UploadError("Unable to extract zip entry: $name");
-            }
-            $head = strlen($head) < 512 ? substr($head . $data, 0, 512) : $head;
-            hash_update($crc, $data);
-            $bytes += strlen($data);
-            $total += strlen($data);
-            if ($total > ZIP_MAX_BYTES) {
-                throw new UploadError("Zip contents are too large (limit is 1 GB uncompressed)");
-            }
-            // A recorded compressed size of 0 cannot be trusted unless the entry is stored, not compressed.
-            $stored = $stat !== false && (int) $stat['comp_method'] === 0;
-            if ($bytes > 64 * 1024 && !$stored && ($compressed === 0 || $bytes > $compressed * ZIP_MAX_RATIO)) {
-                throw new UploadError("Zip entry expands too much: $name");
-            }
-            if ($is_text && str_contains($data, "\0")) {
-                throw new UploadError("File contents do not match the extension: $name");
-            }
-            // Keep a few bytes from the previous chunk, so a tag split across chunks is still found.
-            if ($is_text && stripos($tail . $data, "<?php") !== false) {
-                throw new UploadError("File contents do not match the extension: $name");
-            }
-            $tail = substr($data, -4);
+        try {
+            [$stat, $bytes, $head, $crc] = copy_zip_entry($zip, $i, $in, $out, $name, $total);
+        } finally {
+            // Close both files even when a check above rejects the entry.
+            fclose($in);
+            fclose($out);
         }
-        fclose($in);
-        fclose($out);
         if ($stat === false || hexdec(hash_final($crc)) !== $stat['crc']) {
             throw new UploadError("Damaged file in zip: $name");
         }
         check_head_matches_extension($name, $head, $bytes);
         chmod($target, 0644);
     }
+}
+
+/**
+ * Copy one zip entry to an open file, checking sizes and text contents while writing.
+ * $total is the byte count for the whole zip so far, updated here.
+ * Returns the entry's stat data, bytes written, first 512 bytes, and CRC hash.
+ *
+ * @param resource $in
+ * @param resource $out
+ * @return array{0: array<string, int|string>|false, 1: int, 2: string, 3: \HashContext}
+ */
+function copy_zip_entry(ZipArchive $zip, int $i, $in, $out, string $name, int &$total): array
+{
+    $stat = $zip->statIndex($i);
+    $compressed = $stat === false ? 0 : (int) $stat['comp_size'];
+    $is_text = in_array(strtolower(pathinfo($name, PATHINFO_EXTENSION)), ZIP_TEXT_EXTENSIONS, true);
+    [$bytes, $head, $tail, $crc] = [0, "", "", hash_init("crc32b")];
+    while (!feof($in)) {
+        $data = @fread($in, 1024 * 1024);
+        if ($data === false || fwrite($out, $data) !== strlen($data)) {
+            throw new UploadError("Unable to extract zip entry: $name");
+        }
+        $head = strlen($head) < 512 ? substr($head . $data, 0, 512) : $head;
+        hash_update($crc, $data);
+        $bytes += strlen($data);
+        $total += strlen($data);
+        if ($total > ZIP_MAX_BYTES) {
+            throw new UploadError("Zip contents are too large (limit is 1 GB uncompressed)");
+        }
+        // A recorded compressed size of 0 cannot be trusted unless the entry is stored, not compressed.
+        $stored = $stat !== false && (int) $stat['comp_method'] === 0;
+        if ($bytes > 64 * 1024 && !$stored && ($compressed === 0 || $bytes > $compressed * ZIP_MAX_RATIO)) {
+            throw new UploadError("Zip entry expands too much: $name");
+        }
+        if ($is_text && str_contains($data, "\0")) {
+            throw new UploadError("File contents do not match the extension: $name");
+        }
+        // Keep a few bytes from the previous chunk, so a tag split across chunks is still found.
+        if ($is_text && stripos($tail . $data, "<?php") !== false) {
+            throw new UploadError("File contents do not match the extension: $name");
+        }
+        $tail = substr($data, -4);
+    }
+    return [$stat, $bytes, $head, $crc];
 }
 
 /** Check a single uploaded file's contents the way zip entries are checked. */

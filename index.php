@@ -16,6 +16,8 @@ header('X-Content-Type-Options: nosniff');
 header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
 header('Referrer-Policy: no-referrer');
 
+require_once __DIR__ . "/zipcheck.php";
+
 // Get all user inputs.
 UserInputs::parse();
 
@@ -383,13 +385,11 @@ function fix_filename(?string $inname): string
 function append_output_log(string $message): void
 {
     global $outfile;
-    if ($outfile) {
+    // Only append to a log that still exists, so a rejected upload's cleaned-up
+    // job folder is not recreated just to hold the error message.
+    if ($outfile && file_exists($outfile)) {
         file_put_contents($outfile, "$message\n", FILE_APPEND);
     }
-}
-
-class UploadError extends Exception
-{
 }
 
 function process_uploaded_file(string $dirname): void
@@ -427,6 +427,11 @@ function process_uploaded_file(string $dirname): void
             throw new UploadError("Empty file was uploaded");
         }
 
+        // The page writes its own log to output.txt, so an upload cannot use that name.
+        if (strtolower(basename(str_replace("\\", "/", $file_name))) === "output.txt") {
+            throw new UploadError("The uploaded file cannot be named output.txt");
+        }
+
         // do they claim it's an allowed type?
         if (!in_array($file_ext, $allowed_extensions, strict: true)) {
             throw new UploadError(
@@ -444,9 +449,12 @@ function process_uploaded_file(string $dirname): void
             $zip_archive = new ZipArchive();
             $result = $zip_archive->open($file_tmp);
             if ($result === true) {
-                validate_zip_entries($zip_archive);
-                extract_zip_safely($zip_archive, $dirname);
-                $zip_archive->close();
+                try {
+                    validate_zip_entries($zip_archive);
+                    extract_zip_safely($zip_archive, $dirname);
+                } finally {
+                    $zip_archive->close();
+                }
             } else {
                 throw new UploadError("Unable to unzip uploaded file");
             }
@@ -468,9 +476,6 @@ function process_uploaded_file(string $dirname): void
         throw new UploadError("Error encountered uploading file: " . $e->getMessage());
     }
 }
-
-require_once __DIR__ . "/zipcheck.php";
-
 
 function locate_file_for_ebookmaker(string $dirname): ?string
 {
@@ -495,7 +500,7 @@ function locate_file_for_ebookmaker(string $dirname): ?string
         }
 
         $extension = strtolower($file->getExtension());
-        if ($extension == "txt" && $file->getFilename() != "output.txt") {
+        if ($extension == "txt" && strtolower($file->getFilename()) != "output.txt") {
             $basename_txt = $file->getPathname();
         } elseif ($extension == "htm") {
             $basename_htm = $file->getPathname();

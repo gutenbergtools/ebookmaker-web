@@ -39,3 +39,18 @@ jobs:
         run: cp .github/ci_config.php ./config.php
       - name: Run PHPStan
         run: ./vendor/bin/phpstan --no-ansi --no-progress
+  runtime:
+    # Lint and static analysis cannot catch errors such as a missing include,
+    # so run the zip checks and one upload through index.php.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Setup PHP, composer
+        uses: $/.github/actions/setup-php
+        with:
+          php-version: '8.3'
+      - name: Run runtime tests
+        run: php tests/zipcheck_test.php

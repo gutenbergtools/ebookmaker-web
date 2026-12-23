@@ -9,7 +9,7 @@ runs:
       uses: shivammathur/setup-php@v2 #https://github.com/shivammathur/setup-php
       with:
         php-version: ${{ inputs.php-version }}
-        extensions: mysql, pgsql
+        extensions: mysql, pgsql, zip
         tools: composer
     - name: Install composer dependencies
       shell: bash

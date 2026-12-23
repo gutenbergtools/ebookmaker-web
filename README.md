@@ -19,27 +19,38 @@ The cache holds uploaded files, so configure the web server to serve them
 only as plain files. Nothing in the cache may run as code, change the
 server configuration, or run script in the browser.
 
+Directory listings stay on for the cache, because the result page links to
+each job folder and relies on the listing to show the files. The empty
+`cache/index.htm` described above keeps the list of job folders hidden.
+
 For Apache, with `mod_headers` enabled:
 
 ```apache
 <Directory "/htdocs/ebookmaker/cache">
-    # Serve files as they are: no PHP, CGI, server-side includes or .htaccess.
+    # Serve files as they are: no CGI, server-side includes or .htaccess.
     AllowOverride None
-    Options -ExecCGI -Includes -Indexes -FollowSymLinks
-    php_flag engine off
-    RemoveHandler .php .phtml .php3 .php4 .php5 .php7 .php8 .phps .phar .cgi .pl .py
-    RemoveType .php .phtml .php3 .php4 .php5 .php7 .php8 .phps .phar
+    Options -ExecCGI -Includes +Indexes -FollowSymLinks
+    RemoveHandler .php .phtml .pht .php3 .php4 .php5 .php7 .php8 .phps .phar .cgi .pl .py
+    RemoveType .php .phtml .pht .php3 .php4 .php5 .php7 .php8 .phps .phar
 
     # Stop browsers guessing file types or running script from uploaded files.
     Header always set X-Content-Type-Options "nosniff"
-    Header always set Content-Security-Policy "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-same-origin"
+    Header always set Content-Security-Policy "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-same-origin allow-downloads"
 </Directory>
+
+# With PHP-FPM, PHP must be disabled in a Location, not a Directory.
+# The <If true> is needed because the default php-fpm configuration uses an
+# <If> to set the handler, and that runs after Location.
+<Location /cache>
+    <If true>
+        SetHandler none
+    </If>
+</Location>
 ```
 
-`php_flag` works with mod_php. With PHP-FPM, make sure no `SetHandler` or
-`<FilesMatch>` rule passes files under the cache to PHP-FPM. `Options
--Indexes` turns off directory listings; the result page already links to
-each job folder.
+If the site runs mod_php instead of PHP-FPM, add `php_flag engine off`
+inside the `Directory` block. Do not use `php_flag` with PHP-FPM, where it
+returns an error.
 
 For nginx, never pass anything under `/cache/` to PHP-FPM. Put the deny
 rule above any `location ~ \.php$` block that hands files to PHP-FPM,
@@ -51,15 +62,17 @@ location ~* ^/cache/.*\.(php[0-9]?|phtml|pht|phps|phar|cgi|pl|py|shtml)$ {
 }
 
 location /cache/ {
+    autoindex on;
     add_header X-Content-Type-Options "nosniff" always;
-    add_header Content-Security-Policy "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-same-origin" always;
+    add_header Content-Security-Policy "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-same-origin allow-downloads" always;
     try_files $uri $uri/ =404;
 }
 ```
 
 `script-src 'none'` and `sandbox` stop script in uploaded files. The other
 sources let a book's own images, styles, fonts and audio still show when
-someone opens its HTML from the cache.
+someone opens its HTML from the cache, and `allow-downloads` lets files be
+saved from the folder listing.
 
 Install [ebookmaker](https://github.com/gutenbergtools/ebookmaker) and its
 dependencies and make it accessible to run as the web server.
