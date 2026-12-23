@@ -10,6 +10,12 @@
 
 ini_set('default_charset', 'UTF-8');
 
+// The result page shows user input, so ask the browser not to guess content
+// types and not to run anything the page did not intend.
+header('X-Content-Type-Options: nosniff');
+header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+header('Referrer-Policy: no-referrer');
+
 // Get all user inputs.
 UserInputs::parse();
 
@@ -390,9 +396,6 @@ function process_uploaded_file(string $dirname): void
 {
     global $allowed_extensions;
 
-    // extensions that are forbidden from within the zip
-    $forbidden_extensions = ['phar', 'php', 'phtml', 'py', 'exe', 'dll', 'pl', 'rb', 'cgi'];
-
     // Do basic validation on the file before we do something with it
     // begin a series of validation tests
     try {
@@ -400,6 +403,15 @@ function process_uploaded_file(string $dirname): void
 
         if (!isset($_FILES[$formid]) || !$_FILES[$formid]["name"]) {
             throw new UploadError("No file was uploaded");
+        }
+
+        // Report PHP's own upload errors, such as a file over the server's size limit.
+        $upload_error = (int) $_FILES[$formid]['error'];
+        if ($upload_error === UPLOAD_ERR_INI_SIZE || $upload_error === UPLOAD_ERR_FORM_SIZE) {
+            throw new UploadError("Uploaded file is too large");
+        }
+        if ($upload_error !== UPLOAD_ERR_OK) {
+            throw new UploadError("Upload failed (error $upload_error). Please try again.");
         }
 
         // get the information about the file
@@ -422,26 +434,25 @@ function process_uploaded_file(string $dirname): void
             );
         }
 
-        // If it's a zip, check for any forbidden filename extensions,
-        // and only if none are found extract the entire archive.
+        // If it's a zip, check every entry, and only if all pass extract
+        // the archive one entry at a time.
         if ($file_ext == "zip") {
+            $magic = (string) file_get_contents($file_tmp, false, null, 0, 4);
+            if (!in_array($magic, ["PK\x03\x04", "PK\x05\x06"], strict: true)) {
+                throw new UploadError("Uploaded file is not a zip file");
+            }
             $zip_archive = new ZipArchive();
             $result = $zip_archive->open($file_tmp);
             if ($result === true) {
-                for ($i = 0; $i < $zip_archive->numFiles; $i++) {
-                    $file_name = $zip_archive->getNameIndex($i);
-                    $ext = strtolower(pathinfo($file_name, PATHINFO_EXTENSION));
-                    if (in_array($ext, $forbidden_extensions)) {
-                        throw new UploadError("Disallowed file found in zip: $file_name");
-                    }
-                }
-                validate_zip_size($zip_archive);
-                if (!@$zip_archive->extractTo($dirname)) {
-                    throw new UploadError("Unable to extract files from zip");
-                }
+                validate_zip_entries($zip_archive);
+                extract_zip_safely($zip_archive, $dirname);
+                $zip_archive->close();
             } else {
                 throw new UploadError("Unable to unzip uploaded file");
             }
+        } else {
+            // A single uploaded file gets the same content check as a zip entry.
+            check_file_contents($file_tmp, $file_name);
         }
 
         // Move the file into place. If it's a zip it will keep both the zip
@@ -452,52 +463,243 @@ function process_uploaded_file(string $dirname): void
             throw new UploadError("Error moving uploaded file to working directory");
         }
     } catch (Exception $e) {
+        // Leave nothing from a rejected or failed upload in the public cache.
+        delete_directory_contents($dirname);
         throw new UploadError("Error encountered uploading file: " . $e->getMessage());
     }
 }
 
-// Reject zips that would take up too much disk space once extracted. The sizes
-// recorded in a zip can be forged, so count the actual uncompressed bytes. This
-// is done without writing anything to disk.
-function validate_zip_size(ZipArchive $zip_archive): void
+// Zip limits: at most 10,000 entries and 1 GB unpacked, counting real bytes.
+const ZIP_MAX_ENTRIES = 10000;
+const ZIP_MAX_BYTES = 1024 * 1024 * 1024;
+const ZIP_MAX_RATIO = 100;        // checked once an entry unpacks past 64 KB
+const ZIP_MAX_PATH = 1024;
+const ZIP_MAX_NAME = 255;
+const ZIP_MAX_DEPTH = 20;
+
+// Book file types accepted inside a zip, by extension.
+const ZIP_ALLOWED_EXTENSIONS = [
+    'txt', 'htm', 'html', 'xhtml', 'css', 'jpg', 'jpeg', 'png', 'gif', 'svg',
+    'ttf', 'otf', 'woff', 'woff2', 'mp3', 'mid', 'midi', 'm4a', 'ogg',
+];
+const ZIP_TEXT_EXTENSIONS = ['txt', 'htm', 'html', 'xhtml', 'css', 'svg'];
+// Must not appear anywhere in a name, as in "file.php.jpg".
+const ZIP_FORBIDDEN_EXTENSIONS = [
+    'php', 'php3', 'php4', 'php5', 'php7', 'php8', 'phtml', 'pht', 'phar', 'phps',
+    'cgi', 'pl', 'py', 'rb', 'sh', 'exe', 'dll', 'so', 'htaccess', 'ini',
+    'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar',
+];
+
+/** Reject a zip with unsafe names, links, or file types before anything is written. */
+function validate_zip_entries(ZipArchive $zip): void
 {
-    $max_entries = 10000;
-    $max_bytes = 1024 * 1024 * 1024; // 1 GB
-
-    if ($zip_archive->numFiles > $max_entries) {
-        throw new UploadError("Zip has too many files (limit is $max_entries)");
+    if ($zip->numFiles > ZIP_MAX_ENTRIES) {
+        throw new UploadError("Zip has too many files (limit is " . ZIP_MAX_ENTRIES . ")");
     }
-
-    $total_bytes = 0;
     $seen = [];
-    for ($i = 0; $i < $zip_archive->numFiles; $i++) {
-        $file_name = $zip_archive->getNameIndex($i);
-        if (str_ends_with($file_name, "/")) {
-            continue; // directories have no contents
+    for ($i = 0; $i < $zip->numFiles; $i++) {
+        $name = (string) $zip->getNameIndex($i);
+        $stat = $zip->statIndex($i);
+        if ($stat === false || $stat['encryption_method'] !== 0) {
+            throw new UploadError("Unreadable or encrypted zip entry: $name");
+        }
+        // Unix mode bits mark links and special files, whatever system made the zip.
+        $opsys = 0;
+        $attr = 0;
+        if ($zip->getExternalAttributesIndex($i, $opsys, $attr) && !in_array(($attr >> 16) & 0xF000, [0, 0x8000, 0x4000], true)) {
+            throw new UploadError("Zip entry is a link or special file: $name");
         }
 
-        // getStream() only finds the first entry with a given name, so a
-        // duplicate would be extracted without its size being counted
-        if (isset($seen[$file_name])) {
-            throw new UploadError("Duplicate file found in zip: $file_name");
+        $is_dir = str_ends_with($name, "/");
+        $parts = explode("/", $is_dir ? substr($name, 0, -1) : $name);
+        // ":" is rejected as well: on Windows it can start a drive path or an alternate data stream.
+        $unsafe = $parts === [""] || strlen($name) > ZIP_MAX_PATH || str_contains($name, "\\") || str_contains($name, ":")
+            || preg_match('/[\x00-\x1f\x7f]/', $name);
+        if (count($parts) > ZIP_MAX_DEPTH) {
+            throw new UploadError("Zip entry is nested too deeply: $name");
         }
-        $seen[$file_name] = true;
+        foreach ($parts as $part) {
+            $unsafe = $unsafe || $part === "" || $part === "." || $part === ".." || strlen($part) > ZIP_MAX_NAME;
+        }
+        if ($unsafe) {
+            throw new UploadError("Unsafe zip entry name: $name");
+        }
+        if ($is_dir || skip_zip_entry($name)) {
+            continue;
+        }
 
-        $stream = @$zip_archive->getStream($file_name);
-        if ($stream === false) {
-            throw new UploadError("Unable to read file in zip: $file_name");
+        $base = strtolower((string) end($parts));
+        $pieces = explode(".", $base);
+        // PHP turns a NUL byte in a stored name into a space, so ignore spaces here.
+        $middles = array_map(fn ($piece) => str_replace(" ", "", $piece), array_slice($pieces, 1, -1));
+        if (
+            str_starts_with($base, ".") || str_ends_with($base, ".") || str_ends_with($base, " ") || count($pieces) < 2
+            || !in_array(end($pieces), ZIP_ALLOWED_EXTENSIONS, true) || array_intersect($middles, ZIP_FORBIDDEN_EXTENSIONS)
+        ) {
+            throw new UploadError("Disallowed file in zip: $name");
         }
-        while (!feof($stream)) {
-            $data = @fread($stream, 1024 * 1024);
-            if ($data === false) {
-                throw new UploadError("Unable to read file in zip: $file_name");
+        $key = strtolower(join("/", $parts));
+        if (isset($seen[$key])) {
+            throw new UploadError("Duplicate file found in zip: $name");
+        }
+        $seen[$key] = true;
+    }
+}
+
+/**
+ * Extract a checked zip one entry at a time, checking sizes and contents while writing.
+ * Each folder is confirmed to be inside $dirname, and existing files are never overwritten.
+ */
+function extract_zip_safely(ZipArchive $zip, string $dirname): void
+{
+    $root = realpath($dirname);
+    if ($root === false) {
+        throw new UploadError("Working directory is missing");
+    }
+    $total = 0;
+    for ($i = 0; $i < $zip->numFiles; $i++) {
+        $name = (string) $zip->getNameIndex($i);
+        // The page writes its own log to output.txt before extraction.
+        if (skip_zip_entry($name) || $name === "output.txt") {
+            continue;
+        }
+        $parts = explode("/", rtrim($name, "/"));
+        $folder = $root;
+        foreach (str_ends_with($name, "/") ? $parts : array_slice($parts, 0, -1) as $part) {
+            $folder .= "/$part";
+            if (!is_dir($folder) && !@mkdir($folder, 0755)) {
+                throw new UploadError("Unable to create folder for zip entry: $name");
             }
-            $total_bytes += strlen($data);
-            if ($total_bytes > $max_bytes) {
+            $real = realpath($folder);
+            if ($real === false || !str_starts_with($real . "/", $root . "/")) {
+                throw new UploadError("Zip entry would extract outside the working directory: $name");
+            }
+        }
+        if (str_ends_with($name, "/")) {
+            continue;
+        }
+
+        $target = $folder . "/" . end($parts);
+        $in = @$zip->getStream($name);
+        $out = @fopen($target, "xb"); // fails if anything already exists there
+        if ($in === false || $out === false) {
+            throw new UploadError("Unable to extract zip entry: $name");
+        }
+        $stat = $zip->statIndex($i);
+        $compressed = $stat === false ? 0 : (int) $stat['comp_size'];
+        $is_text = in_array(strtolower(pathinfo($name, PATHINFO_EXTENSION)), ZIP_TEXT_EXTENSIONS, true);
+        [$bytes, $head, $tail, $crc] = [0, "", "", hash_init("crc32b")];
+        while (!feof($in)) {
+            $data = @fread($in, 1024 * 1024);
+            if ($data === false || fwrite($out, $data) !== strlen($data)) {
+                throw new UploadError("Unable to extract zip entry: $name");
+            }
+            $head = strlen($head) < 512 ? substr($head . $data, 0, 512) : $head;
+            hash_update($crc, $data);
+            $bytes += strlen($data);
+            $total += strlen($data);
+            if ($total > ZIP_MAX_BYTES) {
                 throw new UploadError("Zip contents are too large (limit is 1 GB uncompressed)");
             }
+            // A recorded compressed size of 0 cannot be trusted unless the entry is stored, not compressed.
+            $stored = $stat !== false && (int) $stat['comp_method'] === 0;
+            if ($bytes > 64 * 1024 && !$stored && ($compressed === 0 || $bytes > $compressed * ZIP_MAX_RATIO)) {
+                throw new UploadError("Zip entry expands too much: $name");
+            }
+            if ($is_text && str_contains($data, "\0")) {
+                throw new UploadError("File contents do not match the extension: $name");
+            }
+            // Keep a few bytes from the previous chunk, so a tag split across chunks is still found.
+            if ($is_text && stripos($tail . $data, "<?php") !== false) {
+                throw new UploadError("File contents do not match the extension: $name");
+            }
+            $tail = substr($data, -4);
         }
-        fclose($stream);
+        fclose($in);
+        fclose($out);
+        if ($stat === false || hexdec(hash_final($crc)) !== $stat['crc']) {
+            throw new UploadError("Damaged file in zip: $name");
+        }
+        check_head_matches_extension($name, $head, $bytes);
+        chmod($target, 0644);
+    }
+}
+
+/** Check a single uploaded file's contents the way zip entries are checked. */
+function check_file_contents(string $path, string $name): void
+{
+    $in = fopen($path, "rb");
+    if ($in === false) {
+        throw new UploadError("Unable to read uploaded file");
+    }
+    $is_text = in_array(strtolower(pathinfo($name, PATHINFO_EXTENSION)), ZIP_TEXT_EXTENSIONS, true);
+    [$size, $head, $tail] = [0, "", ""];
+    while (!feof($in)) {
+        $data = fread($in, 1024 * 1024);
+        if ($data === false) {
+            fclose($in);
+            throw new UploadError("Unable to read uploaded file");
+        }
+        if ($is_text && (str_contains($data, "\0") || stripos($tail . $data, "<?php") !== false)) {
+            fclose($in);
+            throw new UploadError("File contents do not match the extension: $name");
+        }
+        $tail = substr($data, -4);
+        $head = strlen($head) < 512 ? substr($head . $data, 0, 512) : $head;
+        $size += strlen($data);
+    }
+    fclose($in);
+    check_head_matches_extension($name, $head, $size);
+}
+
+/** Check that a file's first bytes match its extension, and that text is not PHP code. */
+function check_head_matches_extension(string $name, string $head, int $size): void
+{
+    $signatures = [
+        'jpg' => "\xFF\xD8\xFF", 'jpeg' => "\xFF\xD8\xFF", 'png' => "\x89PNG\r\n\x1A\n", 'gif' => ["GIF87a", "GIF89a"],
+        'ttf' => ["\x00\x01\x00\x00", "true", "ttcf"], 'otf' => ["OTTO", "\x00\x01\x00\x00"],
+        'woff' => "wOFF", 'woff2' => "wOF2", 'ogg' => "OggS", 'mid' => "MThd", 'midi' => "MThd",
+    ];
+    $extension = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+    if ($size === 0) {
+        return;
+    }
+    $matches = true;
+    if (isset($signatures[$extension])) {
+        $matches = false;
+        foreach ((array) $signatures[$extension] as $signature) {
+            $matches = $matches || str_starts_with($head, $signature);
+        }
+    } elseif ($extension === 'mp3') {
+        $matches = str_starts_with($head, "ID3") || (strlen($head) > 1 && $head[0] === "\xFF" && (ord($head[1]) & 0xE0) === 0xE0);
+    } elseif ($extension === 'm4a') {
+        $matches = substr($head, 4, 4) === "ftyp";
+    }
+    // Any file, whatever its type, must not contain PHP code.
+    if (!$matches || stripos($head, "<?php") !== false) {
+        throw new UploadError("File contents do not match the extension: $name");
+    }
+}
+
+/** macOS resource forks and Finder metadata, which locate_file_for_ebookmaker() already ignores. */
+function skip_zip_entry(string $name): bool
+{
+    $parts = explode("/", rtrim($name, "/"));
+    return $parts[0] === "__MACOSX" || end($parts) === ".DS_Store";
+}
+
+/** Remove everything inside a directory, keeping the directory itself. */
+function delete_directory_contents(string $dirname): void
+{
+    if (!is_dir($dirname)) {
+        return;
+    }
+    $items = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($dirname, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::CHILD_FIRST
+    );
+    foreach ($items as $item) {
+        $item->isDir() && !$item->isLink() ? @rmdir($item->getPathname()) : @unlink($item->getPathname());
     }
 }
 
@@ -523,13 +725,14 @@ function locate_file_for_ebookmaker(string $dirname): ?string
             continue;
         }
 
-        if ($file->getExtension() == "txt" && $file->getFilename() != "output.txt") {
+        $extension = strtolower($file->getExtension());
+        if ($extension == "txt" && $file->getFilename() != "output.txt") {
             $basename_txt = $file->getPathname();
-        } elseif ($file->getExtension() == "htm") {
+        } elseif ($extension == "htm") {
             $basename_htm = $file->getPathname();
-        } elseif ($file->getExtension() == "html") {
+        } elseif ($extension == "html") {
             $basename_html = $file->getPathname();
-        } elseif ($file->getExtension() == "xhtml") {
+        } elseif ($extension == "xhtml") {
             $basename_xhtml = $file->getPathname();
         }
     }
@@ -544,7 +747,8 @@ function validate_html(string $basename): void
 
     //#### Figure out HTML version if needed, and generate output for user:
     $not_html5 = 0;
-    if (str_ends_with($basename, ".html") || str_ends_with($basename, ".htm")) {
+    $lower_basename = strtolower($basename);
+    if (str_ends_with($lower_basename, ".html") || str_ends_with($lower_basename, ".htm")) {
         // Did we get HTML5? Look at the first line:
         $tmpin = fopen($basename, "r");
         if ($tmpin == false) {
@@ -579,7 +783,7 @@ function validate_html(string $basename): void
         }
     }
 
-    if ($not_html5 || str_ends_with($basename, "xhtml")) {
+    if ($not_html5 || str_ends_with($lower_basename, "xhtml")) {
         echo <<<EOPARA
             <p style='color: blue'>Your HTML does not seem to be HTML version
             5. Be sure to run the appropriate validator, probably the W3C's
