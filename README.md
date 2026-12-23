@@ -15,6 +15,9 @@ seeing the full list of subdirectories you can create an empty
 `./cache/index.htm` file. Directory listings are optional; see the cache
 configuration below.
 
+The upload checks need the PHP `fileinfo`, `zip` and `tokenizer` extensions,
+which are enabled by default in most PHP builds.
+
 The cache holds uploaded files, so configure the web server to serve them
 only as plain files. Nothing in the cache may run as code, change the
 server configuration, or run script in the browser.
@@ -30,8 +33,8 @@ For Apache, with `mod_headers` enabled:
     # Serve files as they are: no CGI, server-side includes or .htaccess.
     AllowOverride None
     Options -ExecCGI -Includes +Indexes -FollowSymLinks
-    RemoveHandler .php .phtml .pht .php3 .php4 .php5 .php7 .php8 .phps .phar .cgi .pl .py
-    RemoveType .php .phtml .pht .php3 .php4 .php5 .php7 .php8 .phps .phar
+    RemoveHandler .php .phtml .pht .php3 .php4 .php5 .php7 .php8 .phps .phar .shtml .cgi .pl .py
+    RemoveType .php .phtml .pht .php3 .php4 .php5 .php7 .php8 .phps .phar .shtml
 
     # Stop browsers guessing file types or running script from uploaded files.
     Header always set X-Content-Type-Options "nosniff"
@@ -62,7 +65,7 @@ location ~* ^/cache/.*\.(php[0-9]?|phtml|pht|phps|phar|cgi|pl|py|shtml)$ {
     deny all;
 }
 
-location /cache/ {
+location ^~ /cache/ {
     autoindex on;
     add_header X-Content-Type-Options "nosniff" always;
     add_header Content-Security-Policy "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-same-origin allow-downloads" always;

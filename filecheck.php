@@ -45,7 +45,7 @@ const FILE_TYPES_BY_EXTENSION = [
     'pdf' => ['application/pdf'],
 ];
 
-// Text types, which are also checked for NUL bytes and PHP code.
+// Text types, which are also checked for binary or UTF-16 encoding and PHP code.
 const FILE_TEXT_EXTENSIONS = ['txt', 'htm', 'html', 'xhtml', 'css', 'svg'];
 
 /** Whether a file name has a text book type, such as .html or .css. */

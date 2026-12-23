@@ -5,7 +5,7 @@
 //
 // validate_zip_entries() checks every entry's name, type and contents rules
 // before anything is written. extract_zip_safely() then extracts one entry at
-// a time, checking sizes and contents while writing. Both throw UploadError.
+// a time, checking sizes while writing. Both throw UploadError.
 // Each extracted file is then checked with check_file_type() from filecheck.php.
 //
 
@@ -111,7 +111,7 @@ function is_allowed_file_name(string $base): bool
 }
 
 /**
- * Extract a checked zip one entry at a time, checking sizes and contents while writing.
+ * Extract a checked zip one entry at a time, checking sizes while writing.
  * Each folder is confirmed to be inside $dirname, and existing files are never overwritten.
  */
 function extract_zip_safely(ZipArchive $zip, string $dirname): void

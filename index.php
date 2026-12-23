@@ -471,7 +471,7 @@ function process_uploaded_file(string $dirname): void
         if (move_uploaded_file($file_tmp, $final_filepath) === false) {
             throw new UploadError("Error moving uploaded file to working directory");
         }
-    } catch (Exception $e) {
+    } catch (Throwable $e) {
         // Leave nothing from a rejected or failed upload in the public cache.
         delete_directory_contents($dirname);
         throw new UploadError("Error encountered uploading file: " . $e->getMessage());
