@@ -80,6 +80,23 @@ foreach ($bad as $what => $entries) {
     check(run_zip("$work/bad.zip", $dir) !== null, "rejects $what");
 }
 
+// Types ebookmaker accepts, including aliases fileinfo reports under another name.
+$mxl = "$work/score.mxl";
+$zip = new ZipArchive();
+$zip->open($mxl, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+$zip->addFromString("score.xml", "<score-partwise/>");
+$zip->close();
+make_zip("$work/types.zip", [
+    "book.html" => $html,
+    "images/cover.jfif" => $jpg,
+    "tune.midi" => "MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60",
+    "book.rst" => "Title\n=====\n\nHello.\n",
+    "score.musicxml" => "<?xml version=\"1.0\"?><score-partwise/>",
+    "score.mxl" => file_get_contents($mxl),
+]);
+$dir = temp_dir();
+check(run_zip("$work/types.zip", $dir) === null && is_file("$dir/images/cover.jfif") && is_file("$dir/score.mxl"), "ebookmaker alias types extract");
+
 // A top-level output.txt in any case is not extracted over the page's log.
 make_zip("$work/log.zip", ["book.html" => $html, "OUTPUT.TXT" => "mine"]);
 $dir = temp_dir();

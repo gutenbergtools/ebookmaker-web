@@ -24,10 +24,17 @@ const FILE_TYPES_BY_EXTENSION = [
     'htm' => ['text/html', 'text/plain', 'text/xml', 'application/xml', 'application/xhtml+xml'],
     'html' => ['text/html', 'text/plain', 'text/xml', 'application/xml', 'application/xhtml+xml'],
     'xhtml' => ['text/html', 'application/xhtml+xml', 'text/xml', 'application/xml', 'text/plain'],
+    'xht' => ['text/html', 'application/xhtml+xml', 'text/xml', 'application/xml', 'text/plain'],
+    'mobile' => ['text/html', 'application/xhtml+xml', 'text/xml', 'application/xml', 'text/plain'],
     'css' => ['text/css', 'text/plain'],
     'svg' => ['image/svg+xml', 'text/xml', 'application/xml', 'text/plain'],
+    'rst' => ['text/plain', 'text/x-rst'],
+    'xml' => ['text/xml', 'application/xml', 'text/plain'],
+    'md' => ['text/plain', 'text/markdown'],
+    'musicxml' => ['text/xml', 'application/xml', 'application/vnd.recordare.musicxml+xml', 'text/plain'],
     'jpg' => ['image/jpeg'],
     'jpeg' => ['image/jpeg'],
+    'jfif' => ['image/jpeg'],
     'png' => ['image/png'],
     'gif' => ['image/gif'],
     'bmp' => ['image/bmp', 'image/x-ms-bmp'],
@@ -39,6 +46,7 @@ const FILE_TYPES_BY_EXTENSION = [
     'mid' => ['audio/midi', 'audio/x-midi'],
     'midi' => ['audio/midi', 'audio/x-midi'],
     'ogg' => ['audio/ogg', 'application/ogg', 'video/ogg'],
+    'oga' => ['audio/ogg', 'application/ogg', 'video/ogg'],
     'wav' => ['audio/x-wav', 'audio/wav', 'audio/vnd.wave'],
     // A compressed MusicXML file is a zip archive, which fileinfo reports as application/zip.
     'mxl' => ['application/zip', 'application/vnd.recordare.musicxml'],
@@ -46,7 +54,7 @@ const FILE_TYPES_BY_EXTENSION = [
 ];
 
 // Text types, which are also checked for binary or UTF-16 encoding and PHP code.
-const FILE_TEXT_EXTENSIONS = ['txt', 'htm', 'html', 'xhtml', 'css', 'svg'];
+const FILE_TEXT_EXTENSIONS = ['txt', 'htm', 'html', 'xhtml', 'xht', 'mobile', 'css', 'svg', 'rst', 'xml', 'md', 'musicxml'];
 
 /** Whether a file name has a text book type, such as .html or .css. */
 function is_text_file(string $name): bool
