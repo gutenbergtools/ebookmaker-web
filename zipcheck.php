@@ -151,8 +151,9 @@ function extract_zip_safely(ZipArchive $zip, string $dirname): void
         }
         $is_dir = str_ends_with($name, "/");
         $parts = explode("/", rtrim($name, "/"));
+        $file_name = $is_dir ? "" : array_pop($parts);
         $folder = $root;
-        foreach ($is_dir ? $parts : array_slice($parts, 0, -1) as $part) {
+        foreach ($parts as $part) {
             $folder .= "/$part";
             if (!is_dir($folder) && !@mkdir($folder, 0755)) {
                 throw new UploadError("Unable to create folder for zip entry: $name");
@@ -166,7 +167,7 @@ function extract_zip_safely(ZipArchive $zip, string $dirname): void
             continue;
         }
 
-        $target = $folder . "/" . end($parts);
+        $target = $folder . "/" . $file_name;
         $in = @$zip->getStream($name);
         $out = @fopen($target, "xb"); // fails if anything already exists there
         if ($in === false || $out === false) {
@@ -206,6 +207,7 @@ function copy_zip_entry(ZipArchive $zip, int $i, $in, $out, string $name, int &$
     }
     $compressed = (int) $stat['comp_size'];
     // Count bytes actually copied; sizes recorded in the zip can be forged.
+    // ZipArchive does not report CRC errors while reading, so compute it here.
     [$entry_bytes, $crc] = [0, hash_init("crc32b")];
     while (!feof($in)) {
         $data = @fread($in, 1024 * 1024);
