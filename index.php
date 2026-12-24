@@ -10,6 +10,14 @@
 
 ini_set('default_charset', 'UTF-8');
 
+// The result page shows user input, so ask the browser not to guess content
+// types and not to run anything the page did not intend.
+header('X-Content-Type-Options: nosniff');
+header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+header('Referrer-Policy: no-referrer');
+
+require_once __DIR__ . "/zipcheck.php";
+
 // Get all user inputs.
 UserInputs::parse();
 
@@ -166,7 +174,15 @@ if (!@file_put_contents($outfile, $bom)) {
     throw new RuntimeException("An error occurred opening $outfile.\nPlease report this.");
 }
 
+// If PHP stops with a fatal error while the upload is handled, the cleanup in
+// process_uploaded_file() never runs. The job folder is cleared in that case.
+UploadCleanup::$dirname = $dirname;
+UploadCleanup::$in_progress = true;
+register_shutdown_function("UploadCleanup::on_shutdown");
+
 process_uploaded_file($dirname);
+
+UploadCleanup::$in_progress = false;
 
 // Find the file to operate on and validate it
 $basename = locate_file_for_ebookmaker($dirname);
@@ -377,21 +393,16 @@ function fix_filename(?string $inname): string
 function append_output_log(string $message): void
 {
     global $outfile;
-    if ($outfile) {
+    // Only append to a log that still exists, so a rejected upload's cleaned-up
+    // job folder is not recreated just to hold the error message.
+    if ($outfile && file_exists($outfile)) {
         file_put_contents($outfile, "$message\n", FILE_APPEND);
     }
-}
-
-class UploadError extends Exception
-{
 }
 
 function process_uploaded_file(string $dirname): void
 {
     global $allowed_extensions;
-
-    // extensions that are forbidden from within the zip
-    $forbidden_extensions = ['phar', 'php', 'phtml', 'py', 'exe', 'dll', 'pl', 'rb', 'cgi'];
 
     // Do basic validation on the file before we do something with it
     // begin a series of validation tests
@@ -400,6 +411,15 @@ function process_uploaded_file(string $dirname): void
 
         if (!isset($_FILES[$formid]) || !$_FILES[$formid]["name"]) {
             throw new UploadError("No file was uploaded");
+        }
+
+        // Report PHP's own upload errors, such as a file over the server's size limit.
+        $upload_error = $_FILES[$formid]['error'];
+        if ($upload_error === UPLOAD_ERR_INI_SIZE || $upload_error === UPLOAD_ERR_FORM_SIZE) {
+            throw new UploadError("Uploaded file is too large");
+        }
+        if ($upload_error !== UPLOAD_ERR_OK) {
+            throw new UploadError("Upload failed (error $upload_error). Please try again.");
         }
 
         // get the information about the file
@@ -415,6 +435,11 @@ function process_uploaded_file(string $dirname): void
             throw new UploadError("Empty file was uploaded");
         }
 
+        // The page writes its own log to output.txt, so an upload cannot use that name.
+        if (strtolower(basename(str_replace("\\", "/", $file_name))) === "output.txt") {
+            throw new UploadError("The uploaded file cannot be named output.txt");
+        }
+
         // do they claim it's an allowed type?
         if (!in_array($file_ext, $allowed_extensions, strict: true)) {
             throw new UploadError(
@@ -422,20 +447,30 @@ function process_uploaded_file(string $dirname): void
             );
         }
 
-        // If it's a zip, check for any forbidden filename extensions,
-        // and only if none are found extract the entire archive.
+        // The stored name must pass the same name rule as a zip entry, so no
+        // script or configuration extension is hidden inside it, as in "file.php.html".
+        $upfile1_name = fix_filename($_FILES[$formid]['name']);
+        if (!is_safe_file_name($upfile1_name)) {
+            throw new UploadError("Disallowed file name: $file_name");
+        }
+
+        // If it's a zip, check every entry, and only if all pass extract
+        // the archive one entry at a time.
         if ($file_ext == "zip") {
+            $finfo = new finfo(FILEINFO_MIME_TYPE);
+            if ($finfo->file($file_tmp) !== "application/zip") {
+                throw new UploadError("Uploaded file is not a zip file");
+            }
             $zip_archive = new ZipArchive();
             $result = $zip_archive->open($file_tmp);
             if ($result === true) {
-                for ($i = 0; $i < $zip_archive->numFiles; $i++) {
-                    $file_name = $zip_archive->getNameIndex($i);
-                    $ext = strtolower(pathinfo($file_name, PATHINFO_EXTENSION));
-                    if (in_array($ext, $forbidden_extensions)) {
-                        throw new UploadError("Disallowed file found in zip: $file_name");
-                    }
+                try {
+                    validate_zip_entries($zip_archive);
+                    extract_zip_safely($zip_archive, $dirname);
+                } finally {
+                    // Close before moving the uploaded file, which Windows refuses while open.
+                    $zip_archive->close();
                 }
-                $zip_archive->extractTo($dirname);
             } else {
                 throw new UploadError("Unable to unzip uploaded file");
             }
@@ -443,13 +478,30 @@ function process_uploaded_file(string $dirname): void
 
         // Move the file into place. If it's a zip it will keep both the zip
         // and the unzipped contents which have already been unzipped to $dirname
-        $upfile1_name = fix_filename($_FILES[$formid]['name']);
         $final_filepath = $dirname . "/" . $upfile1_name;
         if (move_uploaded_file($file_tmp, $final_filepath) === false) {
             throw new UploadError("Error moving uploaded file to working directory");
         }
-    } catch (Exception $e) {
+    } catch (Throwable $e) {
+        // Leave nothing from a rejected or failed upload in the public cache.
+        delete_directory_contents($dirname);
         throw new UploadError("Error encountered uploading file: " . $e->getMessage());
+    }
+}
+
+/** Clears a job folder when PHP stops with a fatal error during its upload. */
+class UploadCleanup
+{
+    public static bool $in_progress = false;
+    public static string $dirname = "";
+
+    public static function on_shutdown(): void
+    {
+        $error = error_get_last();
+        $fatal = $error !== null && in_array($error["type"], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR], true);
+        if (self::$in_progress && $fatal) {
+            delete_directory_contents(self::$dirname);
+        }
     }
 }
 
@@ -475,13 +527,14 @@ function locate_file_for_ebookmaker(string $dirname): ?string
             continue;
         }
 
-        if ($file->getExtension() == "txt" && $file->getFilename() != "output.txt") {
+        $extension = strtolower($file->getExtension());
+        if ($extension == "txt" && strtolower($file->getFilename()) != "output.txt") {
             $basename_txt = $file->getPathname();
-        } elseif ($file->getExtension() == "htm") {
+        } elseif ($extension == "htm") {
             $basename_htm = $file->getPathname();
-        } elseif ($file->getExtension() == "html") {
+        } elseif ($extension == "html") {
             $basename_html = $file->getPathname();
-        } elseif ($file->getExtension() == "xhtml") {
+        } elseif ($extension == "xhtml") {
             $basename_xhtml = $file->getPathname();
         }
     }
@@ -496,7 +549,8 @@ function validate_html(string $basename): void
 
     //#### Figure out HTML version if needed, and generate output for user:
     $not_html5 = 0;
-    if (str_ends_with($basename, ".html") || str_ends_with($basename, ".htm")) {
+    $lower_basename = strtolower($basename);
+    if (str_ends_with($lower_basename, ".html") || str_ends_with($lower_basename, ".htm")) {
         // Did we get HTML5? Look at the first line:
         $tmpin = fopen($basename, "r");
         if ($tmpin == false) {
@@ -531,7 +585,7 @@ function validate_html(string $basename): void
         }
     }
 
-    if ($not_html5 || str_ends_with($basename, "xhtml")) {
+    if ($not_html5 || str_ends_with($lower_basename, "xhtml")) {
         echo <<<EOPARA
             <p style='color: blue'>Your HTML does not seem to be HTML version
             5. Be sure to run the appropriate validator, probably the W3C's
