@@ -224,6 +224,7 @@ function copy_zip_entry(ZipArchive $zip, int $i, $in, $out, string $name, int &$
         }
         // A recorded compressed size of 0 cannot be trusted unless the entry is stored, not compressed.
         $stored = (int) $stat['comp_method'] === 0;
+        // The ratio check stops a zip bomb before it reaches the total byte limit.
         if ($entry_bytes > 64 * 1024 && !$stored && ($compressed === 0 || $entry_bytes > $compressed * ZIP_MAX_RATIO)) {
             throw new UploadError("Zip entry expands too much: $name");
         }
