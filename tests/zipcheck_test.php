@@ -1,12 +1,11 @@
 <?php
 
-// Runtime tests for zipcheck.php and one upload through index.php.
+// Runtime tests for zipcheck.php and uploads through index.php.
 // Run from the repository root: php tests/zipcheck_test.php
 // CI runs lint and static analysis only, which cannot catch errors such as a
 // missing include, so this script exercises the code itself.
 
 $root = dirname(__DIR__);
-require_once $root . "/filecheck.php";
 require_once $root . "/zipcheck.php";
 
 /** @var int $failures */
@@ -39,6 +38,19 @@ function make_zip(string $path, array $entries): void
     $zip->close();
 }
 
+/**
+ * Entries that each add 19 new folders, as deep as the rules allow.
+ * @return array<string, string>
+ */
+function many_folders(int $count): array
+{
+    $entries = [];
+    for ($i = 0; $i < $count; $i++) {
+        $entries["d$i" . str_repeat("/a", 18) . "/x.txt"] = "x";
+    }
+    return $entries;
+}
+
 function run_zip(string $zip_path, string $dir): ?string
 {
     $zip = new ZipArchive();
@@ -66,21 +78,33 @@ check(run_zip("$work/ok.zip", $dir) === null && is_file("$dir/images/cover.jpg")
 // Rejected zips.
 $bad = [
     "path traversal" => ["../escape.html" => $html],
-    "symlink-like php file" => ["book.html" => $html, "shell.php" => "<?php echo 1;"],
+    "php file" => ["book.html" => $html, "shell.php" => "<?php echo 1;"],
     "double extension" => ["book.html" => $html, "file.php.jpg" => $jpg],
     "dotfile" => ["book.html" => $html, ".htaccess" => "x"],
-    "jpeg named png" => ["book.html" => $html, "a.png" => $jpg],
-    "php in html" => ["book.html" => $html . "<?php echo 1;"],
-    "nul in text" => ["book.html" => $html, "notes.txt" => "a\x00b"],
     "case duplicate" => ["Book.html" => $html, "book.html" => $html],
+    "too many folders" => many_folders(60),
 ];
 foreach ($bad as $what => $entries) {
     make_zip("$work/bad.zip", $entries);
     $dir = temp_dir();
     check(run_zip("$work/bad.zip", $dir) !== null, "rejects $what");
 }
+make_zip("$work/folders.zip", many_folders(50));
+$dir = temp_dir();
+check(run_zip("$work/folders.zip", $dir) === null, "accepts 950 folders");
 
-// Types ebookmaker accepts, including aliases fileinfo reports under another name.
+// What a file contains is left to ebookmaker, so a mismatched image, PHP code
+// in HTML and a NUL byte in text all extract.
+make_zip("$work/contents.zip", [
+    "book.html" => $html . "<?php echo 1;",
+    "a.png" => $jpg,
+    "notes.txt" => "a\x00b",
+]);
+$dir = temp_dir();
+check(run_zip("$work/contents.zip", $dir) === null && is_file("$dir/a.png") && is_file("$dir/notes.txt"), "file contents are left to ebookmaker");
+
+// Types besides text and images extract, including a compressed MusicXML file,
+// which is itself a zip archive.
 $mxl = "$work/score.mxl";
 $zip = new ZipArchive();
 $zip->open($mxl, ZipArchive::CREATE | ZipArchive::OVERWRITE);
@@ -95,16 +119,21 @@ make_zip("$work/types.zip", [
     "score.mxl" => file_get_contents($mxl),
 ]);
 $dir = temp_dir();
-check(run_zip("$work/types.zip", $dir) === null && is_file("$dir/images/cover.jfif") && is_file("$dir/score.mxl"), "ebookmaker alias types extract");
+check(run_zip("$work/types.zip", $dir) === null && is_file("$dir/images/cover.jfif") && is_file("$dir/score.mxl"), "other ebookmaker types extract");
+
+// A nested zip archive is not unpacked, so it is refused.
+make_zip("$work/nested.zip", ["book.html" => $html, "inner.zip" => file_get_contents("$work/ok.zip")]);
+$dir = temp_dir();
+check(run_zip("$work/nested.zip", $dir) !== null, "rejects a nested zip");
 
 // A top-level output.txt in any case is not extracted over the page's log.
 make_zip("$work/log.zip", ["book.html" => $html, "OUTPUT.TXT" => "mine"]);
 $dir = temp_dir();
 check(run_zip("$work/log.zip", $dir) === null && !file_exists("$dir/OUTPUT.TXT"), "OUTPUT.TXT is not extracted");
 
-// One upload through index.php, which catches errors such as a missing include.
+// Uploads through index.php, which catch errors such as a missing include.
 $site = temp_dir();
-foreach (["index.php", "zipcheck.php", "filecheck.php"] as $file) {
+foreach (["index.php", "zipcheck.php"] as $file) {
     copy("$root/$file", "$site/$file");
 }
 mkdir("$site/cache");
@@ -142,14 +171,19 @@ function upload(int $port, string $path, string $name, string $mode): string
 
 $response = upload($port, "$work/ok.zip", "book.zip", "json");
 check(str_contains($response, '"output_log"') && !str_contains($response, "undefined function"), "zip upload through index.php succeeds");
-file_put_contents("$work/bad.txt", "text\x00binary");
-$response = upload($port, "$work/bad.txt", "bad.txt", "json");
-check(str_contains($response, '"error"') && str_contains($response, "do not match"), "bad txt upload is rejected in JSON mode");
+
+file_put_contents("$work/single.html", $html);
+$response = upload($port, "$work/single.html", "single.html", "json");
+check(str_contains($response, '"output_log"'), "single file upload through index.php succeeds");
+
+// A single file cannot carry a script extension inside its name either.
+$response = upload($port, "$work/single.html", "book.php.html", "json");
+check(str_contains($response, '"error"') && str_contains($response, "Disallowed file name"), "file with php in its name is rejected in JSON mode");
 $leftovers = [];
 foreach (glob("$site/cache/*", GLOB_ONLYDIR) ?: [] as $job) {
     $leftovers = array_merge($leftovers, array_diff(scandir($job) ?: [], [".", ".."]));
 }
-check(!in_array("bad.txt", $leftovers, true), "rejected upload leaves no files behind");
+check(!in_array("book.php.html", $leftovers, true), "rejected upload leaves no files behind");
 
 proc_terminate($server);
 proc_close($server);

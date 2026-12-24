@@ -15,8 +15,13 @@ seeing the full list of subdirectories you can create an empty
 `./cache/index.htm` file. Directory listings are optional; see the cache
 configuration below.
 
-The upload checks need the PHP `fileinfo`, `zip` and `tokenizer` extensions,
-which are enabled by default in most PHP builds.
+The upload checks need the PHP `fileinfo` and `zip` extensions, which are
+enabled by default in most PHP builds.
+
+The checks on this side only protect the server: a zip is refused if its entry
+names are unsafe, or if it has too many files or folders, or expands too much.
+Whether a file's contents match its name is checked by ebookmaker, so use an
+ebookmaker version that includes those checks.
 
 The cache holds uploaded files, so configure the web server to serve them
 only as plain files. Nothing in the cache may run as code, change the
@@ -56,17 +61,16 @@ If the site runs mod_php instead of PHP-FPM, add `php_flag engine off`
 inside the `Directory` block. Do not use `php_flag` with PHP-FPM, where it
 returns an error.
 
-For nginx, never pass anything under `/cache/` to PHP-FPM. Put the deny
-rule above any `location ~ \.php$` block that hands files to PHP-FPM,
-because nginx uses the first matching regular-expression location:
+For nginx, never pass anything under `/cache/` to PHP-FPM. The `^~` on the
+`/cache/` location makes nginx skip every regular-expression location for
+these files, including any `location ~ \.php$` block that hands files to
+PHP-FPM, so they are only ever served as files. The `index` line makes nginx
+serve `cache/index.htm` in place of the folder list:
 
 ```nginx
-location ~* ^/cache/.*\.(php[0-9]?|phtml|pht|phps|phar|cgi|pl|py|shtml)$ {
-    deny all;
-}
-
 location ^~ /cache/ {
     autoindex on;
+    index index.htm;
     add_header X-Content-Type-Options "nosniff" always;
     add_header Content-Security-Policy "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-same-origin allow-downloads" always;
     try_files $uri $uri/ =404;

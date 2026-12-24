@@ -16,7 +16,6 @@ header('X-Content-Type-Options: nosniff');
 header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
 header('Referrer-Policy: no-referrer');
 
-require_once __DIR__ . "/filecheck.php";
 require_once __DIR__ . "/zipcheck.php";
 
 // Get all user inputs.
@@ -175,7 +174,15 @@ if (!@file_put_contents($outfile, $bom)) {
     throw new RuntimeException("An error occurred opening $outfile.\nPlease report this.");
 }
 
+// If PHP stops with a fatal error while the upload is handled, the cleanup in
+// process_uploaded_file() never runs. The job folder is cleared in that case.
+UploadCleanup::$dirname = $dirname;
+UploadCleanup::$in_progress = true;
+register_shutdown_function("UploadCleanup::on_shutdown");
+
 process_uploaded_file($dirname);
+
+UploadCleanup::$in_progress = false;
 
 // Find the file to operate on and validate it
 $basename = locate_file_for_ebookmaker($dirname);
@@ -440,6 +447,14 @@ function process_uploaded_file(string $dirname): void
             );
         }
 
+        // The name the file gets must pass the same rule as a zip entry, so no
+        // script or configuration extension is hidden inside it, as in "file.php.html".
+        // Its final extension is already checked against the allowed list.
+        $upfile1_name = fix_filename($_FILES[$formid]['name']);
+        if (!is_allowed_file_name($upfile1_name, skip_last: true)) {
+            throw new UploadError("Disallowed file name: $file_name");
+        }
+
         // If it's a zip, check every entry, and only if all pass extract
         // the archive one entry at a time.
         if ($file_ext == "zip") {
@@ -459,14 +474,10 @@ function process_uploaded_file(string $dirname): void
             } else {
                 throw new UploadError("Unable to unzip uploaded file");
             }
-        } else {
-            // A single uploaded file gets the same content check as a zip entry.
-            check_file_contents($file_tmp, $file_name);
         }
 
         // Move the file into place. If it's a zip it will keep both the zip
         // and the unzipped contents which have already been unzipped to $dirname
-        $upfile1_name = fix_filename($_FILES[$formid]['name']);
         $final_filepath = $dirname . "/" . $upfile1_name;
         if (move_uploaded_file($file_tmp, $final_filepath) === false) {
             throw new UploadError("Error moving uploaded file to working directory");
@@ -475,6 +486,22 @@ function process_uploaded_file(string $dirname): void
         // Leave nothing from a rejected or failed upload in the public cache.
         delete_directory_contents($dirname);
         throw new UploadError("Error encountered uploading file: " . $e->getMessage());
+    }
+}
+
+/** Clears a job folder when PHP stops with a fatal error during its upload. */
+class UploadCleanup
+{
+    public static bool $in_progress = false;
+    public static string $dirname = "";
+
+    public static function on_shutdown(): void
+    {
+        $error = error_get_last();
+        $fatal = $error !== null && in_array($error["type"], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR], true);
+        if (self::$in_progress && $fatal) {
+            delete_directory_contents(self::$dirname);
+        }
     }
 }
 
