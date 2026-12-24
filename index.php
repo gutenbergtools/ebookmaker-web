@@ -414,7 +414,7 @@ function process_uploaded_file(string $dirname): void
         }
 
         // Report PHP's own upload errors, such as a file over the server's size limit.
-        $upload_error = (int) $_FILES[$formid]['error'];
+        $upload_error = $_FILES[$formid]['error'];
         if ($upload_error === UPLOAD_ERR_INI_SIZE || $upload_error === UPLOAD_ERR_FORM_SIZE) {
             throw new UploadError("Uploaded file is too large");
         }
@@ -447,9 +447,9 @@ function process_uploaded_file(string $dirname): void
             );
         }
 
-        // The name the file gets must pass the same rule as a zip entry, so no
+        // The stored name must pass the same rule as a zip entry, so no
         // script or configuration extension is hidden inside it, as in "file.php.html".
-        // Its final extension is already checked against the allowed list.
+        // Its final extension has already been checked against the allowed list.
         $upfile1_name = fix_filename($_FILES[$formid]['name']);
         if (!is_allowed_file_name($upfile1_name, skip_last: true)) {
             throw new UploadError("Disallowed file name: $file_name");
@@ -469,6 +469,7 @@ function process_uploaded_file(string $dirname): void
                     validate_zip_entries($zip_archive);
                     extract_zip_safely($zip_archive, $dirname);
                 } finally {
+                    // Close before moving the uploaded file, which Windows refuses while open.
                     $zip_archive->close();
                 }
             } else {

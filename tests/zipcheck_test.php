@@ -38,6 +38,16 @@ function make_zip(string $path, array $entries): void
     $zip->close();
 }
 
+/** Make a zip with one entry carrying the given Unix mode bits. */
+function make_zip_with_mode(string $path, string $name, string $contents, int $mode): void
+{
+    $zip = new ZipArchive();
+    $zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+    $zip->addFromString($name, $contents);
+    $zip->setExternalAttributesIndex(0, ZipArchive::OPSYS_UNIX, $mode << 16);
+    $zip->close();
+}
+
 /**
  * Entries that each add 19 new folders, as deep as the rules allow.
  * @return array<string, string>
@@ -89,6 +99,33 @@ foreach ($bad as $what => $entries) {
     $dir = temp_dir();
     check(run_zip("$work/bad.zip", $dir) !== null, "rejects $what");
 }
+
+// Unix mode bits reject every special file type.
+$bad_modes = [
+    "symlink" => 0120777,
+    "FIFO" => 0010644,
+    "character device" => 0020644,
+    "block device" => 0060644,
+    "socket" => 0140644,
+    "unknown file type" => 0030644,
+];
+foreach ($bad_modes as $what => $mode) {
+    make_zip_with_mode("$work/mode.zip", "book.html", $html, $mode);
+    $dir = temp_dir();
+    check(run_zip("$work/mode.zip", $dir) !== null && !file_exists("$dir/book.html"), "rejects a $what zip entry");
+}
+
+// Regular file mode and zips with no Unix mode bits are accepted.
+make_zip_with_mode("$work/regular_mode.zip", "book.html", $html, 0100644);
+$dir = temp_dir();
+check(run_zip("$work/regular_mode.zip", $dir) === null && is_file("$dir/book.html"), "accepts a regular file mode");
+$zip = new ZipArchive();
+$zip->open("$work/no_mode.zip", ZipArchive::CREATE | ZipArchive::OVERWRITE);
+$zip->addFromString("book.html", $html);
+$zip->setExternalAttributesIndex(0, 0, 0);
+$zip->close();
+$dir = temp_dir();
+check(run_zip("$work/no_mode.zip", $dir) === null && is_file("$dir/book.html"), "accepts a zip entry with no Unix mode bits");
 make_zip("$work/folders.zip", many_folders(50));
 $dir = temp_dir();
 check(run_zip("$work/folders.zip", $dir) === null, "accepts 950 folders");

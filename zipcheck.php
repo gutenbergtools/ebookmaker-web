@@ -28,11 +28,8 @@ const ZIP_MAX_PATH = 1024;
 const ZIP_MAX_NAME = 255;
 const ZIP_MAX_DEPTH = 20;
 
-// These extensions must not appear anywhere in a name, as in "file.php.jpg",
-// because some server configurations act on an extension in the middle of a
-// name, not only the last one. The list follows the OWASP File Upload Cheat
-// Sheet: server-side script and handler extensions, executables, server
-// configuration files, and nested archives, which are never unpacked here.
+// Final extensions must not be server-side scripts, executables, server
+// configuration files, or nested archives, which are never unpacked here.
 const ZIP_FORBIDDEN_EXTENSIONS = [
     'php', 'php3', 'php4', 'php5', 'php7', 'php8', 'phtml', 'pht', 'phar', 'phps',
     'cgi', 'pl', 'py', 'rb', 'sh', 'shtml', 'exe', 'dll', 'so', 'htaccess', 'ini',
@@ -48,12 +45,17 @@ function validate_zip_entries(ZipArchive $zip): void
     $seen = [];
     $folders = [];
     for ($i = 0; $i < $zip->numFiles; $i++) {
-        $name = (string) $zip->getNameIndex($i);
+        $name = $zip->getNameIndex($i);
+        if ($name === false) {
+            throw new UploadError("Unable to read zip entry name");
+        }
         $stat = $zip->statIndex($i);
         if ($stat === false || $stat['encryption_method'] !== 0) {
             throw new UploadError("Unreadable or encrypted zip entry: $name");
         }
-        // Unix mode bits mark links and special files, whatever system made the zip.
+        // The top 16 bits hold the Unix file mode. 0x4000 is a directory and
+        // 0x8000 a regular file; reject links, FIFOs, sockets, devices, and any
+        // other type. Zero is accepted for zips with no Unix mode bits, as on Windows.
         $opsys = 0;
         $attr = 0;
         if ($zip->getExternalAttributesIndex($i, $opsys, $attr) && !in_array(($attr >> 16) & 0xF000, [0, 0x8000, 0x4000], true)) {
@@ -61,7 +63,8 @@ function validate_zip_entries(ZipArchive $zip): void
         }
 
         $is_dir = str_ends_with($name, "/");
-        $parts = explode("/", $is_dir ? substr($name, 0, -1) : $name);
+        $parts = explode("/", rtrim($name, "/"));
+        // Control characters could hide part of a name or break logs and listings.
         // ":" is rejected as well: on Windows it can start a drive path or an alternate data stream.
         $unsafe = $parts === [""] || strlen($name) > ZIP_MAX_PATH || str_contains($name, "\\") || str_contains($name, ":")
             || preg_match('/[\x00-\x1f\x7f]/', $name);
@@ -91,6 +94,7 @@ function validate_zip_entries(ZipArchive $zip): void
         if (!is_allowed_file_name((string) end($parts))) {
             throw new UploadError("Disallowed file in zip: $name");
         }
+        // Lower case catches names that collide on case-insensitive filesystems.
         $key = strtolower(join("/", $parts));
         if (isset($seen[$key])) {
             throw new UploadError("Duplicate file found in zip: $name");
@@ -103,24 +107,25 @@ function validate_zip_entries(ZipArchive $zip): void
 }
 
 /**
- * Whether a file name is safe to keep in the public cache: not hidden, and with
- * no forbidden extension anywhere in the name, as in "file.php.jpg".
- * $skip_last leaves the final extension out, for an upload whose extension has
- * already been checked against the allowed list.
+ * Whether a file name is safe to keep in the public cache: not hidden, at most
+ * one dot so an extension cannot hide behind another, and not a script,
+ * configuration or archive extension. $skip_last leaves the final extension
+ * out, for an upload whose extension was already checked against the allowed list.
  */
 function is_allowed_file_name(string $base, bool $skip_last = false): bool
 {
-    $base = strtolower($base);
     if (str_starts_with($base, ".") || str_ends_with($base, ".") || str_ends_with($base, " ")) {
         return false;
     }
-    // PHP turns a NUL byte in a stored name into a space, so ignore spaces here.
-    foreach (array_slice(explode(".", $base), 1, $skip_last ? -1 : null) as $piece) {
-        if (in_array(str_replace(" ", "", $piece), ZIP_FORBIDDEN_EXTENSIONS, true)) {
-            return false;
-        }
+    $pieces = explode(".", strtolower($base));
+    if (count($pieces) > 2) {
+        return false;
     }
-    return true;
+    if (count($pieces) === 1 || $skip_last) {
+        return true;
+    }
+    // PHP turns a NUL byte in a stored name into a space, so ignore spaces here.
+    return !in_array(str_replace(" ", "", end($pieces)), ZIP_FORBIDDEN_EXTENSIONS, true);
 }
 
 /**
@@ -133,16 +138,20 @@ function extract_zip_safely(ZipArchive $zip, string $dirname): void
     if ($root === false) {
         throw new UploadError("Working directory is missing");
     }
-    $total = 0;
+    $bytes_extracted = 0;
     for ($i = 0; $i < $zip->numFiles; $i++) {
-        $name = (string) $zip->getNameIndex($i);
+        $name = $zip->getNameIndex($i);
+        if ($name === false) {
+            throw new UploadError("Unable to read zip entry name");
+        }
         // The page writes its own log to output.txt before extraction.
         if (skip_zip_entry($name) || strtolower($name) === "output.txt") {
             continue;
         }
+        $is_dir = str_ends_with($name, "/");
         $parts = explode("/", rtrim($name, "/"));
         $folder = $root;
-        foreach (str_ends_with($name, "/") ? $parts : array_slice($parts, 0, -1) as $part) {
+        foreach ($is_dir ? $parts : array_slice($parts, 0, -1) as $part) {
             $folder .= "/$part";
             if (!is_dir($folder) && !@mkdir($folder, 0755)) {
                 throw new UploadError("Unable to create folder for zip entry: $name");
@@ -152,7 +161,7 @@ function extract_zip_safely(ZipArchive $zip, string $dirname): void
                 throw new UploadError("Zip entry would extract outside the working directory: $name");
             }
         }
-        if (str_ends_with($name, "/")) {
+        if ($is_dir) {
             continue;
         }
 
@@ -166,13 +175,13 @@ function extract_zip_safely(ZipArchive $zip, string $dirname): void
             throw new UploadError("Unable to extract zip entry: $name");
         }
         try {
-            [$stat, $crc] = copy_zip_entry($zip, $i, $in, $out, $name, $total);
+            [$stat, $crc] = copy_zip_entry($zip, $i, $in, $out, $name, $bytes_extracted);
         } finally {
             // Close both files even when a check above rejects the entry.
             fclose($in);
             fclose($out);
         }
-        if ($stat === false || hexdec(hash_final($crc)) !== $stat['crc']) {
+        if (hexdec(hash_final($crc)) !== $stat['crc']) {
             throw new UploadError("Damaged file in zip: $name");
         }
         chmod($target, 0644);
@@ -181,32 +190,37 @@ function extract_zip_safely(ZipArchive $zip, string $dirname): void
 
 /**
  * Copy one zip entry to an open file, checking sizes while writing.
- * $total is the byte count for the whole zip so far, updated here.
+ * $bytes_extracted is the byte count for the whole zip so far, updated here.
  * Returns the entry's stat data and CRC hash.
  *
  * @param resource $in
  * @param resource $out
- * @return array{0: array<string, int|string>|false, 1: \HashContext}
+ * @return array{0: array<string, int|string>, 1: \HashContext}
  */
-function copy_zip_entry(ZipArchive $zip, int $i, $in, $out, string $name, int &$total): array
+function copy_zip_entry(ZipArchive $zip, int $i, $in, $out, string $name, int &$bytes_extracted): array
 {
     $stat = $zip->statIndex($i);
-    $compressed = $stat === false ? 0 : (int) $stat['comp_size'];
-    [$bytes, $crc] = [0, hash_init("crc32b")];
+    if ($stat === false) {
+        throw new UploadError("Unable to read zip entry: $name");
+    }
+    $compressed = (int) $stat['comp_size'];
+    // Count bytes actually copied; sizes recorded in the zip can be forged.
+    [$entry_bytes, $crc] = [0, hash_init("crc32b")];
     while (!feof($in)) {
         $data = @fread($in, 1024 * 1024);
         if ($data === false || fwrite($out, $data) !== strlen($data)) {
             throw new UploadError("Unable to extract zip entry: $name");
         }
         hash_update($crc, $data);
-        $bytes += strlen($data);
-        $total += strlen($data);
-        if ($total > ZIP_MAX_BYTES) {
+        $length = strlen($data);
+        $entry_bytes += $length;
+        $bytes_extracted += $length;
+        if ($bytes_extracted > ZIP_MAX_BYTES) {
             throw new UploadError("Zip contents are too large (limit is 1 GB uncompressed)");
         }
         // A recorded compressed size of 0 cannot be trusted unless the entry is stored, not compressed.
-        $stored = $stat !== false && (int) $stat['comp_method'] === 0;
-        if ($bytes > 64 * 1024 && !$stored && ($compressed === 0 || $bytes > $compressed * ZIP_MAX_RATIO)) {
+        $stored = (int) $stat['comp_method'] === 0;
+        if ($entry_bytes > 64 * 1024 && !$stored && ($compressed === 0 || $entry_bytes > $compressed * ZIP_MAX_RATIO)) {
             throw new UploadError("Zip entry expands too much: $name");
         }
     }
@@ -231,6 +245,13 @@ function delete_directory_contents(string $dirname): void
         RecursiveIteratorIterator::CHILD_FIRST
     );
     foreach ($items as $item) {
-        $item->isDir() && !$item->isLink() ? @rmdir($item->getPathname()) : @unlink($item->getPathname());
+        $path = $item->getPathname();
+        if ($item->isDir() && !$item->isLink()) {
+            if (!@rmdir($path)) {
+                throw new UploadError("Unable to remove folder: $path");
+            }
+        } elseif (!@unlink($path)) {
+            throw new UploadError("Unable to remove file: $path");
+        }
     }
 }

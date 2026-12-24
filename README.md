@@ -18,10 +18,11 @@ configuration below.
 The upload checks need the PHP `fileinfo` and `zip` extensions, which are
 enabled by default in most PHP builds.
 
-The checks on this side only protect the server: a zip is refused if its entry
-names are unsafe, or if it has too many files or folders, or expands too much.
-Whether a file's contents match its name is checked by ebookmaker, so use an
-ebookmaker version that includes those checks.
+The checks on this side only protect the server: a zip is refused if any entry
+is not a regular file or folder (symlinks, FIFOs, devices, sockets, and other
+special files), has an unsafe name, or if it has too many files or folders, or
+expands too much. Whether a file's contents match its name is checked by
+ebookmaker, so use an ebookmaker version that includes those checks.
 
 The cache holds uploaded files, so configure the web server to serve them
 only as plain files. Nothing in the cache may run as code, change the
