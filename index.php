@@ -447,11 +447,10 @@ function process_uploaded_file(string $dirname): void
             );
         }
 
-        // The stored name must pass the same rule as a zip entry, so no
+        // The stored name must pass the same name rule as a zip entry, so no
         // script or configuration extension is hidden inside it, as in "file.php.html".
-        // Its final extension has already been checked against the allowed list.
         $upfile1_name = fix_filename($_FILES[$formid]['name']);
-        if (!is_allowed_file_name($upfile1_name, skip_last: true)) {
+        if (!is_safe_file_name($upfile1_name)) {
             throw new UploadError("Disallowed file name: $file_name");
         }
 

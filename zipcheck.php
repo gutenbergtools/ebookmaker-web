@@ -91,7 +91,7 @@ function validate_zip_entries(ZipArchive $zip): void
             continue;
         }
 
-        if (!is_allowed_file_name((string) end($parts))) {
+        if (!is_allowed_zip_file_name(end($parts))) {
             throw new UploadError("Disallowed file in zip: $name");
         }
         // Lower case catches names that collide on case-insensitive filesystems.
@@ -107,25 +107,26 @@ function validate_zip_entries(ZipArchive $zip): void
 }
 
 /**
- * Whether a file name is safe to keep in the public cache: not hidden, at most
- * one dot so an extension cannot hide behind another, and not a script,
- * configuration or archive extension. $skip_last leaves the final extension
- * out, for an upload whose extension was already checked against the allowed list.
+ * Whether a file name is safe to keep in the public cache: not hidden and with
+ * at most one dot, so another extension cannot hide behind the final one.
  */
-function is_allowed_file_name(string $base, bool $skip_last = false): bool
+function is_safe_file_name(string $base): bool
 {
-    if (str_starts_with($base, ".") || str_ends_with($base, ".") || str_ends_with($base, " ")) {
+    return !str_starts_with($base, ".")
+        && !str_ends_with($base, ".")
+        && !str_ends_with($base, " ")
+        && substr_count($base, ".") <= 1;
+}
+
+/** Whether a zip entry's file name is safe to extract into the public cache. */
+function is_allowed_zip_file_name(string $base): bool
+{
+    if (!is_safe_file_name($base)) {
         return false;
     }
-    $pieces = explode(".", strtolower($base));
-    if (count($pieces) > 2) {
-        return false;
-    }
-    if (count($pieces) === 1 || $skip_last) {
-        return true;
-    }
+    $extension = strtolower(pathinfo($base, PATHINFO_EXTENSION));
     // PHP turns a NUL byte in a stored name into a space, so ignore spaces here.
-    return !in_array(str_replace(" ", "", end($pieces)), ZIP_FORBIDDEN_EXTENSIONS, true);
+    return !in_array(str_replace(" ", "", $extension), ZIP_FORBIDDEN_EXTENSIONS, true);
 }
 
 /**
