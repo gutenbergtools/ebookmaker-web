@@ -64,7 +64,8 @@ function validate_zip_entries(ZipArchive $zip): void
 
         $is_dir = str_ends_with($name, "/");
         $parts = explode("/", rtrim($name, "/"));
-        // Control characters could hide part of a name or break logs and listings.
+        // Control characters are rejected because NUL can truncate a path and
+        // newlines can forge log lines; other controls can hide characters in listings.
         // ":" is rejected as well: on Windows it can start a drive path or an alternate data stream.
         $unsafe = $parts === [""] || strlen($name) > ZIP_MAX_PATH || str_contains($name, "\\") || str_contains($name, ":")
             || preg_match('/[\x00-\x1f\x7f]/', $name);
